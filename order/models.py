@@ -191,6 +191,7 @@ class Payment(BaseModel):
     status = models.CharField("وضعیت", max_length=20, choices=PaymentStatus.choices, default=PaymentStatus.PENDING)
     tracking_code = models.CharField("کد پیگیری", max_length=100, blank=True)
     gateway_transaction_id = models.CharField("شناسه تراکنش درگاه", max_length=200, blank=True)
+    gateway_token = models.CharField("توکن درگاه", max_length=200, blank=True, default="")
     paid_at = models.DateTimeField("زمان پرداخت", null=True, blank=True)
 
     class Meta:

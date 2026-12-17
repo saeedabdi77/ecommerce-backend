@@ -6,6 +6,7 @@ from django.db.models import Q
 
 from order.enums import OrderStatus, DeliveryPricingStrategy
 from order.models import Order, OrderItem, OrderItemProduct, DeliveryMethod, OrderConfig, PaymentMethod
+from order.torobpay import TOROBPAY_CODE, order_is_torobpay_eligible
 from product.enums import ProductState
 from product.models import Product
 
@@ -139,7 +140,10 @@ def get_available_payment_methods(order):
     if order is None:
         return PaymentMethod.objects.none()
 
-    return PaymentMethod.objects.filter(is_active=True)
+    methods = PaymentMethod.objects.filter(is_active=True)
+    if methods.filter(code=TOROBPAY_CODE).exists() and not order_is_torobpay_eligible(order):
+        methods = methods.exclude(code=TOROBPAY_CODE)
+    return methods
 
 
 def get_available_delivery_methods(order):

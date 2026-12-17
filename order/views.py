@@ -13,7 +13,7 @@ from rest_framework.views import APIView
 
 from core.base_views import CustomRetrieveAPIView, CustomCreateListUpdateDestroyViewSet, CustomUpdateAPIView, \
     CustomListAPIView, CustomCreateAPIView
-from order.checkout import CheckoutError, handle_zarinpal_callback, start_order_payment
+from order.checkout import CheckoutError, handle_torobpay_callback, handle_zarinpal_callback, start_order_payment
 from order.enums import PaymentStatus
 from order.models import OrderConfig, OrderItem
 from order.serializers import OrderRetrieveSerializer, AddCartItemSerializer, SelectDeliveryAddressSerializer, \
@@ -21,6 +21,7 @@ from order.serializers import OrderRetrieveSerializer, AddCartItemSerializer, Se
     SubmitOrderPaymentSerializer
 from order.utilities import sync_draft_order, get_draft_order, get_available_delivery_methods, get_order_config, \
     get_available_payment_methods
+from order.torobpay import TorobPayError
 from order.zarinpal import ZarinpalError
 
 
@@ -227,7 +228,7 @@ class SubmitOrderPaymentView(CustomCreateAPIView):
                 "message": "Invalid inputs",
                 "details": [{"message": exc.message, "reason": exc.reason}],
             })
-        except ZarinpalError as exc:
+        except (ZarinpalError, TorobPayError) as exc:
             raise ValidationError({
                 "message": "Invalid inputs",
                 "details": [{"message": str(exc), "reason": "payment"}],
@@ -246,6 +247,41 @@ class SubmitOrderPaymentView(CustomCreateAPIView):
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+class TorobPayCallbackView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request, db_alias):
+        try:
+            payment = handle_torobpay_callback(
+                db_alias=db_alias,
+                transaction_id=request.data.get("transactionId"),
+                gateway_state=request.data.get("state"),
+                gateway_amount=request.data.get("amount"),
+            )
+        except CheckoutError as exc:
+            raise ValidationError({
+                "message": "Invalid inputs",
+                "details": [{"message": exc.message, "reason": exc.reason}],
+            })
+        except TorobPayError as exc:
+            raise ValidationError({
+                "message": "Invalid inputs",
+                "details": [{"message": str(exc), "reason": "payment"}],
+            })
+
+        paid = payment.status == PaymentStatus.SUCCESS
+        return Response({
+            "message": "پرداخت با موفقیت انجام شد." if paid else "پرداخت انجام نشد.",
+            "data": {
+                "order_id": payment.order_id,
+                "tracking_code": payment.order.tracking_code,
+                "payment_id": payment.id,
+                "ref_id": payment.tracking_code,
+                "status": payment.order.status if paid else payment.status,
+            },
+        })
 
 
 class ZarinpalCallbackView(APIView):

@@ -164,6 +164,14 @@ class SiteSettings(BaseModel):
         choices=(('IRR', 'ریال'), ('IRT', 'تومان')),
         default='IRR',
     )
+    torobpay_client_id = models.CharField('شناسه کلاینت ترب‌پی', max_length=200, blank=True, default='')
+    torobpay_client_secret = models.CharField('رمز کلاینت ترب‌پی', max_length=256, blank=True, default='')
+    torobpay_username = models.CharField('نام کاربری ترب‌پی', max_length=150, blank=True, default='')
+    torobpay_password = models.CharField('رمز عبور ترب‌پی', max_length=150, blank=True, default='')
+    torobpay_base_url = models.URLField(
+        'آدرس پایه ترب‌پی',
+        default='https://cpg.torobpay.com',
+    )
     dollar_price = models.PositiveBigIntegerField(
         'قیمت دلار',
         null=True,
@@ -239,6 +247,16 @@ class SiteSettings(BaseModel):
 
         if self.zarinpal_currency not in ('IRR', 'IRT'):
             errors['zarinpal_currency'] = 'واحد پول زرین‌پال نامعتبر است.'
+
+        self.torobpay_client_id = (self.torobpay_client_id or '').strip()
+        self.torobpay_client_secret = (self.torobpay_client_secret or '').strip()
+        self.torobpay_username = (self.torobpay_username or '').strip()
+        self.torobpay_password = (self.torobpay_password or '').strip()
+        torobpay_base_url = (self.torobpay_base_url or '').strip().rstrip('/')
+        if not torobpay_base_url:
+            errors['torobpay_base_url'] = 'آدرس ترب‌پی را وارد کنید.'
+        else:
+            self.torobpay_base_url = torobpay_base_url
 
         if self.dollar_price is not None and self.dollar_price < 1:
             errors['dollar_price'] = 'قیمت دلار باید بزرگ‌تر از صفر باشد.'

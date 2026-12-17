@@ -1,9 +1,12 @@
+import uuid
+
 from django.conf import settings
 from django.db import transaction
 from django.urls import reverse
 from django.utils import timezone
 
 from config.middleware import _tenant_local
+from core.site_config import get_site_settings
 from order.enums import OrderStatus, PaymentStatus
 from order.models import Order, OrderItemProduct, Payment
 from order.utilities import (
@@ -12,6 +15,12 @@ from order.utilities import (
     get_draft_order,
     is_order_registration_enabled,
     sync_draft_order,
+)
+from order.torobpay import (
+    TOROBPAY_CODE,
+    TorobPayError,
+    amount_to_rial,
+    get_torobpay_client,
 )
 from order.zarinpal import ZarinpalError, get_zarinpal_client
 from product.enums import ProductState
@@ -140,14 +149,166 @@ def _start_zarinpal_payment(order, method, request, user):
     return PaymentStart(order=order, payment=payment, payment_url=requested.payment_url)
 
 
+def _start_torobpay_payment(order, method, request, user):
+    order = (
+        Order.objects.select_related("delivery_address__city__province", "user")
+        .prefetch_related("items__product_type__category")
+        .get(pk=order.pk)
+    )
+    address = order.delivery_address
+    detail = (address.address_detail or "").strip() if address is not None else ""
+    postal_code = (address.postal_code or "").strip() if address is not None else ""
+    if not detail:
+        raise CheckoutError("برای پرداخت با ترب‌پی آدرس را کامل کنید.", "address")
+    if not postal_code:
+        raise CheckoutError("برای پرداخت با ترب‌پی کد پستی را در آدرس وارد کنید.", "postal_code")
+    if address.city_id is None or address.city.province_id is None:
+        raise CheckoutError("برای پرداخت با ترب‌پی شهر و استان آدرس را کامل کنید.", "address")
+
+    full_name = f"{(order.first_name or '').strip()} {(order.last_name or '').strip()}".strip()
+    if not full_name:
+        raise CheckoutError("نام و نام خانوادگی را همراه آدرس ارسال کنید.", "first_name")
+
+    phone = (getattr(user, "phone_number", None) or order.buyer_phone or "").strip()
+    if not phone:
+        raise CheckoutError("شماره موبایل خریدار لازم است.", "mobile")
+
+    client = get_torobpay_client()
+    site = get_site_settings()
+    currency = (site.zarinpal_currency or "").strip() if site is not None else ""
+    amount_rial = amount_to_rial(order.payable_total, currency)
+    cart_items = []
+    for item in order.items.all():
+        category = ""
+        if item.product_type_id and item.product_type.category_id:
+            category = item.product_type.category.name
+        cart_items.append({
+            "id": str(item.product_type_id),
+            "name": item.product_type.name,
+            "count": item.count,
+            "amount": amount_to_rial(item.price, currency),
+            "category": category or "other",
+            "commissionType": 0,
+        })
+    if not cart_items:
+        raise CheckoutError("سبد خرید خالی است.", "order")
+
+    transaction_id = uuid.uuid4().hex
+    payment = Payment.objects.create(
+        order=order,
+        payment_method=method,
+        amount=order.payable_total,
+        status=PaymentStatus.PENDING,
+        gateway_transaction_id=transaction_id,
+    )
+    shipping_rial = amount_to_rial(order.delivery_cost or 0, currency)
+    try:
+        requested = client.request_payment({
+            "amount": amount_rial,
+            "paymentMethodTypeDto": "ONLINE_CREDIT",
+            "returnURL": _torobpay_callback_url(request),
+            "transactionId": transaction_id,
+            "mobile": phone,
+            "cartList": [{
+                "cartId": str(order.pk),
+                "totalAmount": amount_rial,
+                "taxAmount": 0,
+                "shippingAmount": shipping_rial,
+                "isTaxIncluded": True,
+                "isShipmentIncluded": True,
+                "cartItems": cart_items,
+            }],
+            "address": detail,
+            "postalCode": postal_code,
+            "name_full_customer": full_name,
+            "city": address.city.name,
+            "province": address.city.province.name,
+            "number_phone_registration": phone,
+        })
+    except TorobPayError:
+        _mark_payment_failed(payment.id)
+        raise
+
+    payment.gateway_token = requested.payment_token
+    payment.save(update_fields=("gateway_token",))
+    return PaymentStart(order=order, payment=payment, payment_url=requested.payment_page_url)
+
+
 PAYMENT_GATEWAYS = {
     ZARINPAL_CODE: _start_zarinpal_payment,
+    TOROBPAY_CODE: _start_torobpay_payment,
 }
+
+
+def _torobpay_callback_url(request):
+    db_alias = getattr(request, "db_alias", None) or "default"
+    return request.build_absolute_uri(reverse("torobpay-callback", kwargs={"db_alias": db_alias}))
 
 
 def _zarinpal_callback_url(request):
     db_alias = getattr(request, "db_alias", None) or "default"
     return request.build_absolute_uri(reverse("zarinpal-callback", kwargs={"db_alias": db_alias}))
+
+
+def handle_torobpay_callback(db_alias, transaction_id, gateway_state, gateway_amount):
+    if db_alias not in settings.DATABASES:
+        raise CheckoutError("فروشگاه نامعتبر است.", "tenant")
+    if not transaction_id:
+        raise CheckoutError("شناسه پرداخت ارسال نشده است.", "transactionId")
+
+    _tenant_local.db = db_alias
+    payment = (
+        Payment.objects.filter(gateway_transaction_id=transaction_id)
+        .select_related("order")
+        .first()
+    )
+    if payment is None:
+        raise CheckoutError("پرداخت پیدا نشد.", "transactionId")
+
+    if payment.status == PaymentStatus.SUCCESS and payment.order.status == OrderStatus.PAID:
+        return payment
+
+    state = (gateway_state or "").strip().upper()
+    if state == "FAILED":
+        if payment.status == PaymentStatus.PENDING:
+            _mark_payment_canceled(payment.id)
+            payment.refresh_from_db()
+        return payment
+
+    if payment.status != PaymentStatus.PENDING:
+        raise CheckoutError("وضعیت پرداخت قابل تأیید نیست.", "status")
+    if state != "OK":
+        raise CheckoutError("وضعیت پرداخت نامعتبر است.", "status")
+    if not payment.gateway_token:
+        raise CheckoutError("توکن پرداخت ترب‌پی پیدا نشد.", "payment")
+
+    site = get_site_settings()
+    currency = (site.zarinpal_currency or "").strip() if site is not None else ""
+    if gateway_amount not in (None, ""):
+        try:
+            reported = int(gateway_amount)
+        except (TypeError, ValueError) as exc:
+            raise CheckoutError("مبلغ پرداخت نامعتبر است.", "amount") from exc
+        if reported != amount_to_rial(payment.amount, currency):
+            _mark_payment_failed(payment.id)
+            raise CheckoutError("مبلغ پرداخت با سفارش هم‌خوانی ندارد.", "amount")
+
+    client = get_torobpay_client()
+    verification_id = ""
+    verify_error = None
+    try:
+        verification_id = client.verify_payment(payment.gateway_token).transaction_id
+    except TorobPayError as exc:
+        verify_error = exc
+
+    try:
+        settlement_id = client.settle_payment(payment.gateway_token).transaction_id
+    except TorobPayError as exc:
+        if verify_error is not None and verify_error.code is not None:
+            _mark_payment_failed(payment.id)
+        raise verify_error or exc
+
+    return finalize_successful_payment(payment.id, settlement_id or verification_id)
 
 
 def handle_zarinpal_callback(db_alias, authority, gateway_status):

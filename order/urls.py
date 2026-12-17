@@ -3,7 +3,7 @@ from rest_framework import routers
 
 from order.views import CartRetrieveView, CartItemViewSet, SelectDeliveryAddressView, DeliveryMethodListView, \
     SelectDeliveryMethodView, OrderConfigRetrieveView, PaymentMethodListView, SubmitOrderPaymentView, \
-    ZarinpalCallbackView
+    ZarinpalCallbackView, TorobPayCallbackView
 
 urlpatterns = [
     path("config/", OrderConfigRetrieveView.as_view(), name="order-config"),
@@ -13,6 +13,7 @@ urlpatterns = [
     path("payment-methods/", PaymentMethodListView.as_view(), name="payment-method-list"),
     path("payment/", SubmitOrderPaymentView.as_view(), name="order-payment"),
     path("payments/zarinpal/callback/<str:db_alias>/", ZarinpalCallbackView.as_view(), name="zarinpal-callback"),
+    path("payments/torobpay/callback/<str:db_alias>/", TorobPayCallbackView.as_view(), name="torobpay-callback"),
     path("delivery-method/", SelectDeliveryMethodView.as_view(), name="order-delivery-method"),
 ]
 

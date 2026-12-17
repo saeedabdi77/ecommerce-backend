@@ -18,6 +18,11 @@ class SiteSettingsAdmin(admin.ModelAdmin):
         'zarinpal_api_base_url',
         'zarinpal_start_pay_url',
         'zarinpal_currency',
+        'torobpay_client_id',
+        'torobpay_client_secret',
+        'torobpay_username',
+        'torobpay_password',
+        'torobpay_base_url',
         'dollar_price',
     )
 
