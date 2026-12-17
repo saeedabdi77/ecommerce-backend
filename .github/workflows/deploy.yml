@@ -60,6 +60,15 @@ jobs:
             git pull origin master
             find . -type d -name __pycache__ -prune -exec rm -rf {} +
             docker compose up -d --no-deps --force-recreate django-web celery celery-beat
+            seeded=0
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              if docker compose exec -T django-web python manage.py seed_shop_ghab_cases; then
+                seeded=1
+                break
+              fi
+              sleep 3
+            done
+            test "$seeded" = 1
             docker compose exec -T nginx nginx -s reload
             docker compose ps
             echo "Deployment completed"
