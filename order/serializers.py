@@ -185,9 +185,11 @@ class SubmitOrderPaymentSerializer(CustomSerializer):
 
 
 class PaymentMethodListSerializer(CustomModelSerializer):
+    title = serializers.CharField(source="name", read_only=True)
+
     class Meta:
         model = PaymentMethod
-        fields = ("id", "name", "code", "description")
+        fields = ("id", "name", "title", "code", "description")
 
 
 class DeliveryMethodListSerializer(CustomModelSerializer):

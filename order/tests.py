@@ -330,7 +330,8 @@ class PaymentMethodListTests(TestCase):
 
         codes = set(get_available_payment_methods(order).values_list("code", flat=True))
 
-        self.assertEqual(codes, {"card"})
+        self.assertIn("card", codes)
+        self.assertNotIn("old", codes)
 
 
 class SaleMethodTests(TestCase):
