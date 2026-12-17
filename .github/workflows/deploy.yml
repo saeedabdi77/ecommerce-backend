@@ -11,18 +11,44 @@ jobs:
     steps:
       - name: Deploy to server
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          TOROBPAY_CLIENT_ID: ${{ secrets.TOROBPAY_CLIENT_ID }}
+          TOROBPAY_CLIENT_SECRET: ${{ secrets.TOROBPAY_CLIENT_SECRET }}
+          TOROBPAY_USERNAME: ${{ secrets.TOROBPAY_USERNAME }}
+          TOROBPAY_PASSWORD: ${{ secrets.TOROBPAY_PASSWORD }}
+          TOROBPAY_BASE_URL: ${{ secrets.TOROBPAY_BASE_URL }}
+          SHOP_PUBLIC_URL: ${{ secrets.SHOP_PUBLIC_URL }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           password: ${{ secrets.SERVER_PASSWORD }}
           port: 22
+          envs: TOROBPAY_CLIENT_ID,TOROBPAY_CLIENT_SECRET,TOROBPAY_USERNAME,TOROBPAY_PASSWORD,TOROBPAY_BASE_URL,SHOP_PUBLIC_URL
           script: |
             set -e
             cd /backend
+            touch .env
+            update_env() {
+              key="$1"
+              value="$2"
+              if [ -z "$value" ]; then
+                echo "missing $key" >&2
+                exit 1
+              fi
+              if grep -q "^${key}=" .env; then
+                grep -v "^${key}=" .env > .env.tmp
+                mv .env.tmp .env
+              fi
+              printf '%s=%s\n' "$key" "$value" >> .env
+            }
+            update_env TOROBPAY_CLIENT_ID "$TOROBPAY_CLIENT_ID"
+            update_env TOROBPAY_CLIENT_SECRET "$TOROBPAY_CLIENT_SECRET"
+            update_env TOROBPAY_USERNAME "$TOROBPAY_USERNAME"
+            update_env TOROBPAY_PASSWORD "$TOROBPAY_PASSWORD"
+            update_env TOROBPAY_BASE_URL "$TOROBPAY_BASE_URL"
+            update_env SHOP_PUBLIC_URL "$SHOP_PUBLIC_URL"
             git pull origin master
-            docker compose up -d
-            docker compose restart django-web celery celery-beat
+            docker compose up -d --force-recreate django-web celery celery-beat
             docker compose exec -T nginx nginx -s reload
-            # docker compose up -d --build
             docker compose ps
-            echo "✅ Deployment completed!"
+            echo "Deployment completed"

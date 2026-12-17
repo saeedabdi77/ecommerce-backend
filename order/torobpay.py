@@ -30,6 +30,13 @@ class TorobPayConfirmation:
         self.transaction_id = transaction_id
 
 
+class TorobPayOffer:
+    def __init__(self, eligible, title="", description=""):
+        self.eligible = eligible
+        self.title = title
+        self.description = description
+
+
 class TorobPayClient:
     def __init__(self, client_id, client_secret, username, password, base_url, timeout=15):
         if not all((client_id, client_secret, username, password, base_url)):
@@ -54,10 +61,12 @@ class TorobPayClient:
             params={"amount": amount_rial},
             bearer=True,
         )
-        response = body.get("response")
-        if not isinstance(response, dict):
-            return False
-        return bool(response.get("eligible"))
+        response = body.get("response") if isinstance(body.get("response"), dict) else {}
+        return TorobPayOffer(
+            eligible=bool(response.get("eligible")),
+            title=str(response.get("title_message") or ""),
+            description=str(response.get("description") or ""),
+        )
 
     def request_payment(self, payload):
         body = self._request("POST", "/api/online/payment/v1/token", json=payload, bearer=True)
@@ -73,6 +82,12 @@ class TorobPayClient:
 
     def settle_payment(self, payment_token):
         return self._confirm("/api/online/payment/v1/settle", payment_token)
+
+    def revert_payment(self, payment_token):
+        return self._confirm("/api/online/payment/v1/revert", payment_token)
+
+    def cancel_payment(self, payment_token):
+        return self._confirm("/api/online/payment/v1/cancel", payment_token)
 
     def _confirm(self, path, payment_token):
         body = self._request("POST", path, json={"paymentToken": payment_token}, bearer=True)
@@ -153,65 +168,64 @@ def clear_token_cache():
     _token_cache.clear()
 
 
-def amount_to_rial(amount, currency):
+def amount_to_rial(amount):
     try:
         value = int(amount)
     except (TypeError, ValueError) as exc:
         raise TorobPayError("مبلغ ترب‌پی نامعتبر است.") from exc
     if value < 0:
         raise TorobPayError("مبلغ ترب‌پی نامعتبر است.")
-    if currency == "IRT":
-        return value * 10
-    return value
+    return value * 10
 
 
-def credentials_ready(site):
-    if site is None:
-        return False
+def credentials_ready():
+    from django.conf import settings
+
     return all((
-        (site.torobpay_client_id or "").strip(),
-        (site.torobpay_client_secret or "").strip(),
-        (site.torobpay_username or "").strip(),
-        (site.torobpay_password or "").strip(),
-        (site.torobpay_base_url or "").strip(),
+        (settings.TOROBPAY_CLIENT_ID or "").strip(),
+        (settings.TOROBPAY_CLIENT_SECRET or "").strip(),
+        (settings.TOROBPAY_USERNAME or "").strip(),
+        (settings.TOROBPAY_PASSWORD or "").strip(),
+        (settings.TOROBPAY_BASE_URL or "").strip(),
     ))
 
 
 def get_torobpay_client():
-    from core.site_config import get_site_settings
+    from django.conf import settings
 
-    site = get_site_settings()
-    if not credentials_ready(site):
+    if not credentials_ready():
         raise TorobPayError("ترب‌پی تنظیم نشده است.")
 
     return TorobPayClient(
-        client_id=site.torobpay_client_id.strip(),
-        client_secret=site.torobpay_client_secret.strip(),
-        username=site.torobpay_username.strip(),
-        password=site.torobpay_password.strip(),
-        base_url=site.torobpay_base_url.strip(),
+        client_id=settings.TOROBPAY_CLIENT_ID.strip(),
+        client_secret=settings.TOROBPAY_CLIENT_SECRET.strip(),
+        username=settings.TOROBPAY_USERNAME.strip(),
+        password=settings.TOROBPAY_PASSWORD.strip(),
+        base_url=settings.TOROBPAY_BASE_URL.strip(),
     )
 
 
-def order_is_torobpay_eligible(order):
-    from core.site_config import get_site_settings
-
-    site = get_site_settings()
-    if not credentials_ready(site):
-        return False
-
+def check_eligibility(amount_toman):
+    if not credentials_ready():
+        return {"eligible": False}
     try:
-        amount = amount_to_rial(order.payable_total, site.zarinpal_currency)
+        amount_rial = amount_to_rial(amount_toman)
     except TorobPayError:
-        return False
-
-    if amount < MIN_AMOUNT_RIAL or amount > MAX_AMOUNT_RIAL:
-        return False
-
+        return {"eligible": False}
+    if amount_rial < MIN_AMOUNT_RIAL or amount_rial > MAX_AMOUNT_RIAL:
+        return {"eligible": False}
     try:
-        return get_torobpay_client().eligible(amount)
+        offer = get_torobpay_client().eligible(amount_rial)
     except TorobPayError:
-        return False
+        return {"eligible": False}
+    if not offer.eligible:
+        return {"eligible": False}
+    result = {"eligible": True}
+    if offer.title:
+        result["title"] = offer.title
+    if offer.description:
+        result["description"] = offer.description
+    return result
 
 
 def _error_message(error, status_code):

@@ -1,9 +1,10 @@
+from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 
-from django.http import Http404
+from django.http import Http404, HttpResponse
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -13,7 +14,14 @@ from rest_framework.views import APIView
 
 from core.base_views import CustomRetrieveAPIView, CustomCreateListUpdateDestroyViewSet, CustomUpdateAPIView, \
     CustomListAPIView, CustomCreateAPIView
-from order.checkout import CheckoutError, handle_torobpay_callback, handle_zarinpal_callback, start_order_payment
+from order.checkout import (
+    CheckoutError,
+    handle_torobpay_callback,
+    handle_zarinpal_callback,
+    read_torobpay_payment,
+    start_order_payment,
+    start_torobpay_request,
+)
 from order.enums import PaymentStatus
 from order.models import OrderConfig, OrderItem
 from order.serializers import OrderRetrieveSerializer, AddCartItemSerializer, SelectDeliveryAddressSerializer, \
@@ -21,7 +29,7 @@ from order.serializers import OrderRetrieveSerializer, AddCartItemSerializer, Se
     SubmitOrderPaymentSerializer
 from order.utilities import sync_draft_order, get_draft_order, get_available_delivery_methods, get_order_config, \
     get_available_payment_methods
-from order.torobpay import TorobPayError
+from order.torobpay import TorobPayError, check_eligibility
 from order.zarinpal import ZarinpalError
 
 
@@ -249,6 +257,36 @@ class SubmitOrderPaymentView(CustomCreateAPIView):
         )
 
 
+class TorobPayEligibleView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response(check_eligibility(request.query_params.get("amount")))
+
+
+class TorobPayRequestView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        try:
+            result = start_torobpay_request(
+                user=request.user,
+                order_id=request.data.get("orderId"),
+                request=request,
+            )
+        except CheckoutError as exc:
+            raise ValidationError({
+                "message": exc.message,
+                "details": [{"message": exc.message, "reason": exc.reason}],
+            })
+        except TorobPayError as exc:
+            raise ValidationError({
+                "message": str(exc),
+                "details": [{"message": str(exc), "reason": "payment"}],
+            })
+        return Response({"paymentUrl": result.payment_url})
+
+
 class TorobPayCallbackView(APIView):
     permission_classes = [AllowAny]
 
@@ -262,26 +300,38 @@ class TorobPayCallbackView(APIView):
             )
         except CheckoutError as exc:
             raise ValidationError({
-                "message": "Invalid inputs",
+                "message": exc.message,
                 "details": [{"message": exc.message, "reason": exc.reason}],
             })
         except TorobPayError as exc:
             raise ValidationError({
-                "message": "Invalid inputs",
+                "message": str(exc),
                 "details": [{"message": str(exc), "reason": "payment"}],
             })
+        return _torobpay_shop_redirect(payment.order_id)
 
-        paid = payment.status == PaymentStatus.SUCCESS
-        return Response({
-            "message": "پرداخت با موفقیت انجام شد." if paid else "پرداخت انجام نشد.",
-            "data": {
-                "order_id": payment.order_id,
-                "tracking_code": payment.order.tracking_code,
-                "payment_id": payment.id,
-                "ref_id": payment.tracking_code,
-                "status": payment.order.status if paid else payment.status,
-            },
-        })
+
+class TorobPayStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            payload = read_torobpay_payment(request.user, request.query_params.get("orderId"))
+        except CheckoutError as exc:
+            raise ValidationError({
+                "message": exc.message,
+                "details": [{"message": exc.message, "reason": exc.reason}],
+            })
+        return Response(payload)
+
+
+def _torobpay_shop_redirect(order_id):
+    base = (getattr(settings, "SHOP_PUBLIC_URL", "") or "").strip().rstrip("/")
+    if not base:
+        return Response({"orderId": order_id, "method": "torob"})
+    response = HttpResponse(status=303)
+    response["Location"] = f"{base}/payment/callback?method=torob&orderId={order_id}"
+    return response
 
 
 class ZarinpalCallbackView(APIView):
