@@ -28,6 +28,7 @@ from drf_yasg import openapi
 from decouple import config
 
 from config.admin_sites import default_admin, test_admin, fix_bazi, shop_ghab, fashion_jewelry
+from order.views import SubmitOrderPaymentView
 
 VERSION = 1
 
@@ -63,4 +64,5 @@ urlpatterns = [
     path(f'api/v{VERSION}/repair/', include('repair.urls')),
     path(f'api/v{VERSION}/installation/', include('installation.urls')),
     path(f'api/v{VERSION}/order/', include('order.urls')),
+    path(f'api/v{VERSION}/shop/orders/', SubmitOrderPaymentView.as_view(), name='shop-orders'),
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
