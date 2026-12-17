@@ -6,6 +6,7 @@ from django.dispatch import receiver
 
 from config.middleware import _tenant_local
 from core.tasks import send_pattern_code_sms
+from order.enums import OrderStatus
 from order.models import Order, OrderStatusMessage
 
 logger = logging.getLogger(__name__)
@@ -49,5 +50,29 @@ def queue_order_status_sms(sender, instance, created, update_fields=None, **kwar
             send_pattern_code_sms.delay(phone, pattern_code, parameters, log_type, db_alias)
         except Exception:
             logger.exception('Failed to enqueue order status SMS for order %s', instance.pk)
+
+    transaction.on_commit(enqueue)
+
+
+@receiver(post_save, sender=Order)
+def queue_digipay_delivery(sender, instance, created, update_fields=None, **kwargs):
+    if update_fields is not None and "status" not in update_fields:
+        return
+
+    previous_status = getattr(instance, "_previous_status", None)
+    if created or previous_status is None or previous_status == instance.status:
+        return
+    if instance.status != OrderStatus.DELIVERED:
+        return
+
+    order_id = instance.pk
+
+    def enqueue():
+        from order.checkout import deliver_digipay_order
+
+        try:
+            deliver_digipay_order(order_id)
+        except Exception:
+            logger.exception("Failed to notify DigiPay delivery for order %s", order_id)
 
     transaction.on_commit(enqueue)

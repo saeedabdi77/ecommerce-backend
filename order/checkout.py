@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import timedelta
 
@@ -16,12 +17,24 @@ from order.utilities import (
     is_order_registration_enabled,
     sync_draft_order,
 )
+from order.digipay import (
+    DELIVERY_PURCHASE_TYPES,
+    DIGIPAY_CODE,
+    DURABLE_PRODUCT_TYPE,
+    DigiPayError,
+    amount_to_rial as digipay_amount_to_rial,
+    get_digipay_client,
+    normalize_cell_number,
+    pack_pending_reference,
+    unpack_pending_reference,
+)
 from order.torobpay import TOROBPAY_CODE, TorobPayError, amount_to_rial, get_torobpay_client
 from order.zarinpal import ZarinpalError, get_zarinpal_client
 from product.enums import ProductState
 from product.models import Product
 
 ZARINPAL_CODE = "zarinpal"
+logger = logging.getLogger(__name__)
 
 
 def _db_alias():
@@ -389,6 +402,237 @@ def _torobpay_status_payload(payment):
             payload["refId"] = payment.tracking_code
         return payload
     return {"success": False, "message": "پرداخت انجام نشد."}
+
+
+def start_digipay_request(user, order_id, request):
+    try:
+        order_id = int(order_id)
+    except (TypeError, ValueError) as exc:
+        raise CheckoutError("سفارش پیدا نشد.", "orderId") from exc
+
+    order = Order.objects.filter(pk=order_id, user=user).first()
+    if order is None:
+        raise CheckoutError("سفارش پیدا نشد.", "orderId")
+    if order.status == OrderStatus.PAID:
+        raise CheckoutError("این سفارش قبلاً پرداخت شده است.", "orderId")
+    if order.status == OrderStatus.DRAFT:
+        if not is_order_registration_enabled():
+            raise CheckoutError(ORDER_REGISTRATION_DISABLED_MESSAGE, "registration_enabled")
+        order = _reserve_and_submit(order.id)
+        if order is None:
+            raise CheckoutError("سبد خرید پیدا نشد.", "orderId")
+    elif order.status != OrderStatus.SUBMITTED:
+        raise CheckoutError("این سفارش قابل پرداخت نیست.", "orderId")
+
+    order = Order.objects.prefetch_related("items__product_type__brand").get(pk=order.pk)
+    phone = (getattr(user, "phone_number", None) or order.buyer_phone or "").strip()
+    try:
+        cell_number = normalize_cell_number(phone)
+    except DigiPayError as exc:
+        raise CheckoutError(str(exc), "mobile") from exc
+
+    amount_rial = digipay_amount_to_rial(order.payable_total)
+    basket_items = []
+    for item in order.items.all():
+        brand = "other"
+        if item.product_type_id and item.product_type.brand_id:
+            brand = item.product_type.brand.name
+        basket_items.append({
+            "productCode": str(item.product_type_id),
+            "brand": brand,
+            "productType": DURABLE_PRODUCT_TYPE,
+            "count": item.count,
+        })
+    if not basket_items:
+        raise CheckoutError("سبد خرید خالی است.", "order")
+
+    method = _digipay_method()
+    provider_id = uuid.uuid4().hex
+    payment = Payment.objects.create(
+        order=order,
+        payment_method=method,
+        amount=order.payable_total,
+        status=PaymentStatus.PENDING,
+        gateway_transaction_id=provider_id,
+    )
+    try:
+        ticket = get_digipay_client().create_ticket(
+            amount=amount_rial,
+            cell_number=cell_number,
+            provider_id=provider_id,
+            callback_url=_digipay_callback_url(request),
+            basket={"basketId": str(order.pk)[:30], "items": basket_items},
+        )
+    except DigiPayError:
+        _mark_payment_failed(payment.id)
+        raise
+
+    return PaymentStart(order=order, payment=payment, payment_url=ticket.redirect_url)
+
+
+def _digipay_method():
+    method = PaymentMethod.objects.filter(code=DIGIPAY_CODE).first()
+    if method is None:
+        raise CheckoutError("روش پرداخت دیجی‌پی پیدا نشد.", "payment")
+    return method
+
+
+def _digipay_callback_url(request):
+    db_alias = getattr(request, "db_alias", None) or "default"
+    return request.build_absolute_uri(reverse("digipay-callback", kwargs={"db_alias": db_alias}))
+
+
+def handle_digipay_callback(db_alias, provider_id, gateway_amount, tracking_code, gateway_result, purchase_type):
+    if db_alias not in settings.DATABASES:
+        raise CheckoutError("فروشگاه نامعتبر است.", "tenant")
+    if not provider_id:
+        raise CheckoutError("شناسه پرداخت ارسال نشده است.", "providerId")
+
+    _tenant_local.db = db_alias
+    payment = (
+        Payment.objects.filter(gateway_transaction_id=str(provider_id))
+        .select_related("order")
+        .first()
+    )
+    if payment is None:
+        raise CheckoutError("پرداخت پیدا نشد.", "providerId")
+    if payment.status == PaymentStatus.SUCCESS and payment.order.status == OrderStatus.PAID:
+        return payment
+
+    result = (gateway_result or "").strip().upper()
+    if result == "FAILURE" or not (tracking_code or "").strip():
+        _mark_payment_canceled(payment.id)
+        payment.refresh_from_db()
+        return payment
+    return _confirm_digipay_payment(payment, gateway_amount, str(tracking_code).strip(), purchase_type)
+
+
+def read_digipay_payment(user, order_id):
+    try:
+        order_id = int(order_id)
+    except (TypeError, ValueError) as exc:
+        raise CheckoutError("سفارش پیدا نشد.", "orderId") from exc
+    order = Order.objects.filter(pk=order_id, user=user).first()
+    if order is None:
+        raise CheckoutError("سفارش پیدا نشد.", "orderId")
+    payment = (
+        order.payments.filter(payment_method__code=DIGIPAY_CODE)
+        .order_by("-id")
+        .first()
+    )
+    if payment is None:
+        return {"success": False, "message": "پرداختی برای این سفارش ثبت نشده است."}
+    pending = unpack_pending_reference(payment.gateway_token)
+    if payment.status == PaymentStatus.PENDING and pending is not None:
+        age = timezone.now() - payment.created_at
+        if age <= timedelta(minutes=3):
+            purchase_type, tracking_code = pending
+            _confirm_digipay_payment(payment, digipay_amount_to_rial(payment.amount), tracking_code, purchase_type)
+            payment.refresh_from_db()
+    return _digipay_status_payload(payment)
+
+
+def _confirm_digipay_payment(payment, gateway_amount, tracking_code, purchase_type):
+    payment = Payment.objects.select_related("order").get(pk=payment.pk)
+    if payment.status == PaymentStatus.SUCCESS and payment.order.status == OrderStatus.PAID:
+        return payment
+    if payment.status != PaymentStatus.PENDING:
+        return payment
+    try:
+        reported = int(gateway_amount)
+        purchase_type = int(purchase_type)
+    except (TypeError, ValueError):
+        _mark_payment_failed(payment.id)
+        payment.refresh_from_db()
+        return payment
+    if reported != digipay_amount_to_rial(payment.amount):
+        _mark_payment_failed(payment.id)
+        payment.refresh_from_db()
+        return payment
+    if not _goods_are_deliverable(payment.order):
+        _mark_payment_canceled(payment.id)
+        payment.refresh_from_db()
+        return payment
+
+    payment.gateway_token = pack_pending_reference(purchase_type, tracking_code)
+    payment.save(update_fields=("gateway_token",))
+    try:
+        verification = get_digipay_client().verify_purchase(
+            purchase_type,
+            tracking_code,
+            payment.gateway_transaction_id,
+        )
+    except DigiPayError as exc:
+        if exc.code is not None:
+            _mark_payment_failed(payment.id)
+        payment.refresh_from_db()
+        return payment
+    try:
+        verified_amount = None if verification.amount is None else int(verification.amount)
+    except (TypeError, ValueError):
+        _mark_payment_failed(payment.id)
+        payment.refresh_from_db()
+        return payment
+    if verified_amount is not None and verified_amount != reported:
+        _mark_payment_failed(payment.id)
+        payment.refresh_from_db()
+        return payment
+
+    payment = finalize_successful_payment(payment.id, verification.tracking_code)
+    payment.gateway_token = str(purchase_type)
+    payment.save(update_fields=("gateway_token",))
+    return payment
+
+
+def _digipay_status_payload(payment):
+    payment.refresh_from_db()
+    order = payment.order
+    if payment.status == PaymentStatus.SUCCESS and order.status == OrderStatus.PAID:
+        payload = {"success": True}
+        if payment.tracking_code:
+            payload["refId"] = payment.tracking_code
+        return payload
+    return {"success": False, "message": "پرداخت انجام نشد."}
+
+
+def deliver_digipay_order(order_id):
+    payment = (
+        Payment.objects.filter(
+            order_id=order_id,
+            payment_method__code=DIGIPAY_CODE,
+            status=PaymentStatus.SUCCESS,
+        )
+        .select_related("order")
+        .order_by("-id")
+        .first()
+    )
+    if payment is None or not payment.tracking_code:
+        return
+    try:
+        purchase_type = int(payment.gateway_token)
+    except (TypeError, ValueError):
+        return
+    if purchase_type not in DELIVERY_PURCHASE_TYPES:
+        return
+
+    order = payment.order
+    products = [
+        item.product_type.name
+        for item in order.items.select_related("product_type")
+        if item.product_type_id
+    ]
+    if not products:
+        return
+    try:
+        get_digipay_client().deliver_purchase(
+            purchase_type,
+            payment.tracking_code,
+            str(order.tracking_code),
+            products,
+            int(timezone.now().timestamp() * 1000),
+        )
+    except DigiPayError:
+        logger.exception("DigiPay delivery failed for order %s", order_id)
 
 
 def handle_zarinpal_callback(db_alias, authority, gateway_status):

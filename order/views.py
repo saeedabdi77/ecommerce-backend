@@ -16,10 +16,13 @@ from core.base_views import CustomRetrieveAPIView, CustomCreateListUpdateDestroy
     CustomListAPIView, CustomCreateAPIView
 from order.checkout import (
     CheckoutError,
+    handle_digipay_callback,
     handle_torobpay_callback,
     handle_zarinpal_callback,
+    read_digipay_payment,
     read_torobpay_payment,
     start_order_payment,
+    start_digipay_request,
     start_torobpay_request,
 )
 from order.enums import PaymentStatus
@@ -29,6 +32,7 @@ from order.serializers import OrderRetrieveSerializer, AddCartItemSerializer, Se
     SubmitOrderPaymentSerializer
 from order.utilities import sync_draft_order, get_draft_order, get_available_delivery_methods, get_order_config, \
     get_available_payment_methods
+from order.digipay import DigiPayError
 from order.torobpay import TorobPayError, check_eligibility
 from order.zarinpal import ZarinpalError
 
@@ -326,11 +330,84 @@ class TorobPayStatusView(APIView):
 
 
 def _torobpay_shop_redirect(order_id):
+    return _shop_payment_redirect(order_id, "torob")
+
+
+class DigiPayRequestView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        try:
+            result = start_digipay_request(
+                user=request.user,
+                order_id=request.data.get("orderId"),
+                request=request,
+            )
+        except CheckoutError as exc:
+            raise ValidationError({
+                "message": exc.message,
+                "details": [{"message": exc.message, "reason": exc.reason}],
+            })
+        except DigiPayError as exc:
+            raise ValidationError({
+                "message": str(exc),
+                "details": [{"message": str(exc), "reason": "payment"}],
+            })
+        return Response({"paymentUrl": result.payment_url})
+
+
+class DigiPayCallbackView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, db_alias):
+        return self._callback(db_alias, request.query_params)
+
+    def post(self, request, db_alias):
+        return self._callback(db_alias, request.data)
+
+    def _callback(self, db_alias, source):
+        try:
+            payment = handle_digipay_callback(
+                db_alias=db_alias,
+                provider_id=source.get("providerId"),
+                gateway_amount=source.get("amount"),
+                tracking_code=source.get("trackingCode"),
+                gateway_result=source.get("result"),
+                purchase_type=source.get("type"),
+            )
+        except CheckoutError as exc:
+            raise ValidationError({
+                "message": exc.message,
+                "details": [{"message": exc.message, "reason": exc.reason}],
+            })
+        except DigiPayError as exc:
+            raise ValidationError({
+                "message": str(exc),
+                "details": [{"message": str(exc), "reason": "payment"}],
+            })
+        return _shop_payment_redirect(payment.order_id, "digipay")
+
+
+class DigiPayStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            payload = read_digipay_payment(request.user, request.query_params.get("orderId"))
+        except CheckoutError as exc:
+            raise ValidationError({
+                "message": exc.message,
+                "details": [{"message": exc.message, "reason": exc.reason}],
+            })
+        return Response(payload)
+
+
+def _shop_payment_redirect(order_id, method):
     base = (getattr(settings, "SHOP_PUBLIC_URL", "") or "").strip().rstrip("/")
     if not base:
-        return Response({"orderId": order_id, "method": "torob"})
+        return Response({"orderId": order_id, "method": method})
     response = HttpResponse(status=303)
-    response["Location"] = f"{base}/payment/callback?method=torob&orderId={order_id}"
+    response["Location"] = f"{base}/payment/callback?method={method}&orderId={order_id}"
     return response
 
 

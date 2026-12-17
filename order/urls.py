@@ -3,7 +3,8 @@ from rest_framework import routers
 
 from order.views import CartRetrieveView, CartItemViewSet, SelectDeliveryAddressView, DeliveryMethodListView, \
     SelectDeliveryMethodView, OrderConfigRetrieveView, PaymentMethodListView, SubmitOrderPaymentView, \
-    ZarinpalCallbackView, TorobPayCallbackView, TorobPayEligibleView, TorobPayRequestView, TorobPayStatusView
+    ZarinpalCallbackView, TorobPayCallbackView, TorobPayEligibleView, TorobPayRequestView, TorobPayStatusView, \
+    DigiPayCallbackView, DigiPayRequestView, DigiPayStatusView
 
 urlpatterns = [
     path("config/", OrderConfigRetrieveView.as_view(), name="order-config"),
@@ -17,6 +18,9 @@ urlpatterns = [
     path("payments/torobpay/request/", TorobPayRequestView.as_view(), name="torobpay-request"),
     path("payments/torobpay/verify/", TorobPayStatusView.as_view(), name="torobpay-verify"),
     path("payments/torobpay/callback/<str:db_alias>/", TorobPayCallbackView.as_view(), name="torobpay-callback"),
+    path("payments/digipay/request/", DigiPayRequestView.as_view(), name="digipay-request"),
+    path("payments/digipay/verify/", DigiPayStatusView.as_view(), name="digipay-verify"),
+    path("payments/digipay/callback/<str:db_alias>/", DigiPayCallbackView.as_view(), name="digipay-callback"),
     path("delivery-method/", SelectDeliveryMethodView.as_view(), name="order-delivery-method"),
 ]
 
