@@ -26,7 +26,7 @@ from order.checkout import (
     start_torobpay_request,
 )
 from order.enums import PaymentStatus
-from order.models import OrderConfig, OrderItem
+from order.models import OrderConfig, OrderItem, PaymentMethod
 from order.serializers import OrderRetrieveSerializer, AddCartItemSerializer, SelectDeliveryAddressSerializer, \
     DeliveryMethodListSerializer, SelectDeliveryMethodSerializer, OrderConfigSerializer, PaymentMethodListSerializer, \
     SubmitOrderPaymentSerializer
@@ -167,21 +167,32 @@ class SelectDeliveryAddressView(CustomUpdateAPIView):
         return order
 
 
-class PaymentMethodListView(CustomListAPIView):
-    serializer_class = PaymentMethodListSerializer
+class PaymentMethodListView(APIView):
     permission_classes = [IsAuthenticated]
 
-    def get_queryset(self):
-        order = get_draft_order(self.request.user)
-        if order is not None:
-            order = sync_draft_order(order)
-        self.order = order
-        return PaymentMethod.objects.filter(is_active=True).order_by("id")
+    def get(self, request):
+        _ensure_digipay_method()
+        methods = PaymentMethod.objects.filter(is_active=True).order_by("id")
+        data = list(PaymentMethodListSerializer(methods, many=True).data)
+        return Response({
+            "message": "Instances listed successfully",
+            "results": data,
+            "data": data,
+        })
 
-    def get_serializer_context(self):
-        context = super().get_serializer_context()
-        context["order"] = self.order
-        return context
+
+def _ensure_digipay_method():
+    method, _created = PaymentMethod.objects.get_or_create(
+        code="digipay",
+        defaults={
+            "name": "خرید اعتباری دیجی‌پی",
+            "description": "پرداخت اعتباری و اقساطی با دیجی‌پی",
+            "is_active": True,
+        },
+    )
+    if not method.is_active:
+        method.is_active = True
+        method.save(update_fields=("is_active",))
 
 
 class DeliveryMethodListView(CustomListAPIView):
