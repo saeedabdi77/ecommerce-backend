@@ -172,6 +172,7 @@ class PaymentMethodListView(APIView):
 
     def get(self, request):
         _ensure_digipay_method()
+        _ensure_torobpay_method()
         methods = PaymentMethod.objects.filter(is_active=True).order_by("id")
         data = list(PaymentMethodListSerializer(methods, many=True).data)
         return Response({
@@ -187,6 +188,20 @@ def _ensure_digipay_method():
         defaults={
             "name": "خرید اعتباری دیجی‌پی",
             "description": "پرداخت اعتباری و اقساطی با دیجی‌پی",
+            "is_active": True,
+        },
+    )
+    if not method.is_active:
+        method.is_active = True
+        method.save(update_fields=("is_active",))
+
+
+def _ensure_torobpay_method():
+    method, _created = PaymentMethod.objects.get_or_create(
+        code="torobpay",
+        defaults={
+            "name": "خرید اعتباری ترب‌پی",
+            "description": "پرداخت اقساطی با ترب‌پی",
             "is_active": True,
         },
     )

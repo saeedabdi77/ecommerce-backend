@@ -4,6 +4,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from config.middleware import _tenant_local
+from order.enums import DeliveryPricingStrategy
+from order.models import DeliveryMethod, DeliveryPricing
 from product.enums import ProductState
 from product.management.commands._phone_cases import PHONE_CASES
 from product.models import Brand, Category, Product, ProductType
@@ -13,6 +15,8 @@ SALE_PRICE = 1_300_000
 SAMSUNG_SALE_PRICE = 1_200_000
 CATEGORY_SLUG = "phone-case"
 CATEGORY_NAME = "قاب گوشی"
+DELIVERY_NAME = "ارسال به سراسر کشور"
+DELIVERY_PRICE = 200_000
 BRAND_NAMES = {
     "apple": "اپل",
     "samsung": "سامسونگ",
@@ -54,6 +58,7 @@ class Command(BaseCommand):
                 category = self.seed_category(database)
                 brands = self.seed_brands(database)
                 created_types, stocked = self.seed_cases(database, category, brands, stock)
+                self.seed_delivery(database)
         finally:
             if hasattr(_tenant_local, "db"):
                 del _tenant_local.db
@@ -73,6 +78,32 @@ class Command(BaseCommand):
             if not model_name.strip():
                 raise CommandError(f"Missing model name for {slug}.")
             seen.add(slug)
+
+    def seed_delivery(self, database):
+        method, created = DeliveryMethod.objects.using(database).get_or_create(
+            name=DELIVERY_NAME,
+            defaults={
+                "description": "ارسال به تمام شهرها",
+                "is_active": True,
+                "is_tehran_city_only": False,
+            },
+        )
+        if not created and (not method.is_active or method.is_tehran_city_only):
+            method.is_active = True
+            method.is_tehran_city_only = False
+            method.save(using=database, update_fields=["is_active", "is_tehran_city_only", "updated_at"])
+
+        pricing, pricing_created = DeliveryPricing.objects.using(database).get_or_create(
+            delivery_method=method,
+            strategy=DeliveryPricingStrategy.FIXED,
+            defaults={"price": DELIVERY_PRICE, "condition": {}},
+        )
+        if not pricing_created and pricing.price != DELIVERY_PRICE:
+            pricing.price = DELIVERY_PRICE
+            pricing.save(using=database, update_fields=["price", "updated_at"])
+        self.stdout.write(
+            f'Delivery {method.name} {"created" if created else "exists"} at {DELIVERY_PRICE}'
+        )
 
     def seed_category(self, database):
         category, created = Category.objects.using(database).get_or_create(
